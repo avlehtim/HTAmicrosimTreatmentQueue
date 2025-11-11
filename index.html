@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>HTA Microsimulation – Treatment Queue (JS, fixed)</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"/>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+body { padding: 2rem; background: #f8f9fa; }
+.card { margin-bottom: 1.5rem; }
+.loader { text-align: center; padding: 2rem; color: #666; }
+#results { font-family: monospace; }
+.btn-run { margin-top: 1rem; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1 class="mb-4">HTA Microsimulation – Treatment Queue (JS, fixed)</h1>
+<div class="card mb-4">
+  <div class="card-body">
+    <h5 class="card-title">Model</h5>
+    <p class="card-text">
+      This microsimulation describes the progression of patients according to health status through the following states:
+      <strong>Healthy</strong>, <strong>Sick</strong>, <strong>Sicker</strong>, <strong>Sicker_queue</strong>,
+      <strong>Sicker_treatment</strong>, and <strong>Death</strong>.
+      The simulation accounts for treatment capacity, queue formation, and transition probabilities between states.
+      The results include the proportions of states over time and the queue length.
+    </p>
+  </div>
+</div>
+  <div class="row">
+    <div class="col-md-6">
+      <div class="card">
+        <div class="card-body">
+          <h5 class="card-title">Parameters</h5>
+          <form id="paramsForm">
+            <div class="mb-2">
+              <label class="form-label">Individuals:</label>
+              <input type="number" class="form-control" id="n_i" value="5000" min="1000" max="100000"/>
+            </div>
+            <div class="mb-2">
+              <label class="form-label">Cycles:</label>
+              <input type="number" class="form-control" id="n_t" value="60" min="10" max="100"/>
+            </div>
+            <div class="mb-2">
+              <label class="form-label">Transition probability directly to treatment (queue empty) i.e. Sicker -> Sicker_treatment:</label>
+              <input type="number" class="form-control" id="p_S2_treat" value="0.1" step="0.05" min="0" max="1"/>
+            </div>
+            <div class="mb-2">
+              <label class="form-label">To queue (queue not empty) i.e. Sicker -> Sicker_treatment_queue:</label>
+              <input type="number" class="form-control" id="p_S2_queue" value="0.4" step="0.05" min="0" max="1"/>
+            </div>
+            <div class="mb-2">
+              <label class="form-label">Treatable per cycle:</label>
+              <input type="number" class="form-control" id="capacity" value="1" min="1" max="50"/>
+            </div>
+            <button type="button" class="btn btn-success btn-run" id="runSim">Run simulation</button>
+          </form>
+        </div>
+      </div>
+    </div>
+    <div class="col-md-6">
+      <div class="card">
+        <div class="card-body">
+          <h5 class="card-title">Results</h5>
+          <div id="results" class="small">
+            <p><em>Click "Run simulation".</em></p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="row">
+    <div class="col-12">
+      <div class="card">
+        <div class="card-body">
+          <h5 class="card-title">State proportion over time</h5>
+          <div id="tracePlot"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="row">
+    <div class="col-12">
+      <div class="card">
+        <div class="card-body">
+          <h5 class="card-title">Queue length over time</h5>
+          <div id="queuePlot"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+const STATES = ["Healthy", "Sick", "Sicker", "Sicker_queue", "Sicker_treatment", "Death"];
+const N_STATES = STATES.length;
+const pHD = 0.005;
+const pHS1 = 0.15;
+const pS1H = 0.5;
+const pS1S2 = 0.105;
+const rrS1 = 3;
+const rrS2 = 10;
+const rHD = -Math.log(1 - pHD);
+const rS1D = rrS1 * rHD;
+const rS2D = rrS2 * rHD;
+const pS1D = 1 - Math.exp(-rS1D);
+const pS2D = 1 - Math.exp(-rS2D);
+const cH = 2000, cS1 = 4000, cS2 = 15000, cQueue = 10000, cTrt = 12000, cDeath = 0;
+const uH = 1.0, uS1 = 0.75, uS2 = 0.5, uQueue = 0.45, uTrt = 0.95, uDeath = 0;
+function runSimulation(params) {
+  const { n_i, n_t, p_S2_treat_if_free, p_S2_queue, capacity } = params;
+  const d_c = 0.03, d_e = 0.03;
+  const dwc = Array.from({length: n_t + 1}, (_, t) => 1 / Math.pow(1 + d_c, t));
+  const dwe = Array.from({length: n_t + 1}, (_, t) => 1 / Math.pow(1 + d_e, t));
+  const states = new Array(n_i).fill(0);
+  const costs = new Array(n_i * (n_t + 1)).fill(0);
+  const qalys = new Array(n_i * (n_t + 1)).fill(0);
+  const trace = Array.from({length: n_t + 1}, () => new Array(N_STATES).fill(0));
+  const queueLengths = new Array(n_t + 1).fill(0);
+  for (let i = 0; i < n_i; i++) { costs[i] = cH; qalys[i] = uH; }
+  trace[0][0] = 1;
+  for (let t = 0; t < n_t; t++) {
+    const current = states.slice();
+    const currentQueueIndices = current.map((s,i) => s===3?i:-1).filter(i=>i>=0);
+    const currentQueueLength = currentQueueIndices.length;
+    queueLengths[t] = currentQueueLength;
+    let queueOrder = [];
+    if (currentQueueLength>0){ queueOrder = currentQueueIndices.slice().sort(()=>Math.random()-0.5); }
+    const P = current.map(()=>new Array(N_STATES).fill(0));
+    for (let i = 0; i < n_i; i++) {
+      const s = current[i];
+      if(s===0){ P[i][0]=1-pHS1-pHD; P[i][1]=pHS1; P[i][5]=pHD; }
+      else if(s===1){ P[i][0]=pS1H; P[i][1]=1-pS1H-pS1S2-pS1D; P[i][2]=pS1S2; P[i][5]=pS1D; }
+      else if(s===3){ P[i][3]=1-pS2D; P[i][5]=pS2D; }
+      else if(s===4){ const pTD = pS2D*0.5; P[i][4]=1-pTD; P[i][5]=pTD; }
+      else if(s===5){ P[i][5]=1; }
+    }
+    const sickerIndices = current.map((s,i)=>s===2?i:-1).filter(i=>i>=0);
+    for(const i of sickerIndices){
+      const p_stay = 1 - pS2D - p_S2_treat_if_free - p_S2_queue;
+      const p_to_trt = p_S2_treat_if_free;
+      const p_to_queue = p_S2_queue;
+      const r = Math.random();
+      if(r < pS2D) P[i][5]=1;
+      else if(r < pS2D + p_to_queue) P[i][3]=1;
+      else if(r < pS2D + p_to_queue + p_to_trt) P[i][4]=1;
+      else P[i][2]=1;
+    }
+    if(currentQueueLength>0 && capacity>0){
+      const firstToTreat = queueOrder.slice(0,capacity);
+      for(const idx of firstToTreat){ P[idx].fill(0); P[idx][4]=1; }
+    }
+    for(let i=0;i<n_i;i++){
+      const cum = P[i].reduce((acc,p,j)=>{ acc[j]=(acc[j-1]||0)+p; return acc; },[]);
+      const r=Math.random();
+      const nextState = cum.findIndex(c=>r<=c);
+      states[i]=nextState;
+      const idx = i*(n_t+1)+(t+1);
+      if(nextState===0){ costs[idx]=cH; qalys[idx]=uH; }
+      else if(nextState===1){ costs[idx]=cS1; qalys[idx]=uS1; }
+      else if(nextState===2){ costs[idx]=cS2; qalys[idx]=uS2; }
+      else if(nextState===3){ costs[idx]=cQueue; qalys[idx]=uQueue; }
+      else if(nextState===4){ costs[idx]=cS2+cTrt; qalys[idx]=uTrt; }
+      else{ costs[idx]=cDeath; qalys[idx]=uDeath; }
+    }
+    const count = new Array(N_STATES).fill(0);
+    states.forEach(s=>count[s]++);
+    count.forEach((c,s)=>trace[t+1][s]=c/n_i);
+    queueLengths[t+1] = states.filter(s=>s===3).length;
+  }
+  let totalCost=0,totalQALY=0;
+  for(let i=0;i<n_i;i++){
+    let dc=0,dq=0;
+    for(let t=0;t<=n_t;t++){
+      const idx = i*(n_t+1)+t;
+      dc += costs[idx]*dwc[t];
+      dq += qalys[idx]*dwe[t];
+    }
+    totalCost += dc; totalQALY += dq;
+  }
+  return { meanCost: totalCost/n_i, meanQALY: totalQALY/n_i, trace, queueLengths };
+}
+document.getElementById('runSim').addEventListener('click',()=>{
+  const resultsDiv=document.getElementById('results');
+  resultsDiv.innerHTML='<div class="loader">Simulating...</div>';
+  const params={
+    n_i: parseInt(document.getElementById('n_i').value),
+    n_t: parseInt(document.getElementById('n_t').value),
+    p_S2_treat_if_free: parseFloat(document.getElementById('p_S2_treat').value),
+    p_S2_queue: parseFloat(document.getElementById('p_S2_queue').value),
+    capacity: parseInt(document.getElementById('capacity').value)
+  };
+  setTimeout(()=>{
+    const result = runSimulation(params);
+    resultsDiv.innerHTML=`
+      <p><strong>Avg. discounted cost:</strong> ${result.meanCost.toFixed(0)} €</p>
+      <p><strong>Avg. discounted QALY:</strong> ${result.meanQALY.toFixed(3)}</p>
+    `;
+    const traceData = STATES.map((state,s)=>({
+      x:Array.from({length:params.n_t+1},(_,i)=>i),
+      y:result.trace.map(row=>row[s]),
+      type:'scatter',
+      mode:'lines',
+      name:state
+    }));
+    Plotly.newPlot('tracePlot',traceData,{
+      title:'State proportion over time',
+      xaxis:{title:'Cycle'},
+      yaxis:{title:'Proportion',range:[0,1]}
+    },{responsive:true});
+    Plotly.newPlot('queuePlot',[{
+      x:Array.from({length:params.n_t+1},(_,i)=>i),
+      y:result.queueLengths,
+      type:'scatter',
+      mode:'lines',
+      name:'Queue length',
+      line:{color:'red',width:2}
+    }],{
+      title:'Queue length over time',
+      xaxis:{title:'Cycle'},
+      yaxis:{title:'Individuals in queue'}
+    },{responsive:true});
+  },100);
+});
+</script>
+</body>
+</html>
